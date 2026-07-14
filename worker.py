@@ -3,12 +3,32 @@ MARKET DATA RECORDER — V0.1
 worker.py — Multi-Threaded Data Collection Worker
 
 Spawned by launcher.py as an independent OS process.
-Handles WebSocket streaming, raw CSV writing, and
-optional Black-Scholes Greeks calculation for options.
+Handles WebSocket streaming, raw CSV writing (Stage 1), and
+Black-Scholes Greeks calculation for options (Stage 2).
 
-Arguments (passed by launcher.py automatically):
+Arguments passed by launcher.py automatically:
   --tokens   Comma-separated list of instrument tokens
   --layout   SPLIT or COMBINED
+
+Bug fixes in this version
+--------------------------
+Fix 1 — FILE PATH COLLISION
+  Stage 1 raw ticks and Stage 2 Greeks now write to separate files.
+  Raw options data  → RELIANCE_PE_1310_FnO_20260713.csv
+  Analytics output  → RELIANCE_PE_1310_FnO_analytics_20260713.csv
+
+Fix 2 — SPOT CACHE MISSING WARNING
+  If the underlying equity token is not in this worker's batch,
+  Stage 2 logs a clear warning instead of silently returning None.
+
+Fix 3 — PAISE TO RUPEES CONVERSION
+  The Arrow Trade SDK streams all prices in paise (x100).
+  The instruments.csv strike prices are in rupees.
+  All prices are now divided by 100 before entering Black-Scholes.
+
+Fix 4 — STAGE 2 BATCHED WRITES
+  Stage 2 now batches Greeks rows in memory and flushes every 50
+  rows, matching Stage 1's pattern. No more per-tick file opens.
 """
 
 import argparse
@@ -21,7 +41,7 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, fields
 from datetime import datetime, date
 from pathlib import Path
 
@@ -42,68 +62,54 @@ log = logging.getLogger("worker")
 
 # =================================================================
 # SECTION 2 — ARGUMENT PARSING
-# Receives token list and layout mode from launcher.py
 # =================================================================
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Arrow Trade Worker V0.1")
-    parser.add_argument(
-        "--tokens",
-        required=True,
-        help="Comma-separated instrument token IDs",
-    )
-    parser.add_argument(
-        "--layout",
-        choices=["SPLIT", "COMBINED"],
-        default="SPLIT",
-        help="SPLIT = one CSV per instrument, COMBINED = single CSV",
-    )
+    parser.add_argument("--tokens", required=True)
+    parser.add_argument("--layout", choices=["SPLIT", "COMBINED"], default="SPLIT")
     return parser.parse_args()
 
 
 # =================================================================
-# SECTION 3 — CONFIGURATION
+# SECTION 3 — CONSTANTS & SHARED STATE
 # =================================================================
 
-OUTPUT_DIR = Path(".")
-CSV_FLUSH_EVERY = 50
+OUTPUT_DIR         = Path(".")
+CSV_FLUSH_EVERY    = 50
 MAX_RECONNECT_DELAY = 60
-STREAM_MODE = DataMode.FULL   # FULL gives OHLC + depth needed for Greeks
+STREAM_MODE        = DataMode.FULL
+RISK_FREE_RATE     = 0.065
 
-# Risk-free rate for Black-Scholes (use current 91-day T-bill rate)
-RISK_FREE_RATE = 0.065
-
-# In-memory cache: token → instrument metadata
-# Populated by launcher via env or kept minimal here
+# Token → instrument metadata (populated at startup from env vars)
 token_registry: dict[int, dict] = {}
 
-# Shared spot price cache: symbol → latest LTP
-# Stage 2 reads this to get underlying price for options Greeks
+# Underlying symbol → latest spot price IN RUPEES (updated by Stage 1)
 spot_price_cache: dict[str, float] = {}
-spot_price_lock = threading.Lock()
+spot_price_lock  = threading.Lock()
 
-_STOP = object()   # poison pill for queue shutdown
+_STOP = object()   # poison pill for clean thread shutdown
 
 
 # =================================================================
-# SECTION 4 — TICK DATA SCHEMAS
+# SECTION 4 — DATA SCHEMAS
 # =================================================================
 
 @dataclass
 class RawTickRow:
-    """One raw market tick — written by Stage 1."""
-    received_at: str
-    token: int
-    symbol: str
+    """One raw market tick — written to disk by Stage 1."""
+    received_at:     str
+    token:           int
+    symbol:          str
     instrument_type: str
-    ltp: float
-    net_change: float
-    open: float
-    high: float
-    low: float
-    close: float
-    volume: int
-    avg_price: float
+    ltp:             float   # stored in paise as received from SDK
+    net_change:      float
+    open:            float
+    high:            float
+    low:             float
+    close:           float
+    volume:          int
+    avg_price:       float
 
     @classmethod
     def headers(cls) -> list[str]:
@@ -116,19 +122,24 @@ class RawTickRow:
 @dataclass
 class GreeksRow:
     """Options tick enriched with IV and Greeks — written by Stage 2."""
-    received_at: str
-    token: int
-    symbol: str
-    ltp: float
-    underlying_price: float
-    strike: float
-    expiry: str
+    received_at:          str
+    token:                int
+    symbol:               str
+    ltp_rupees:           float   # option price in rupees
+    underlying_rupees:    float   # spot price in rupees
+    strike_rupees:        float   # strike price in rupees
+    expiry:               str
     time_to_expiry_years: float
-    implied_volatility: float | None
-    delta: float | None
-    gamma: float | None
-    theta: float | None
-    vega: float | None
+    implied_volatility:   float | None
+    delta:                float | None
+    gamma:                float | None
+    theta:                float | None
+    vega:                 float | None
+    open:                 float | None
+    high:                 float | None
+    low:                  float | None
+    close:                float | None
+    avg_price:            float | None
 
     @classmethod
     def headers(cls) -> list[str]:
@@ -139,56 +150,73 @@ class GreeksRow:
 
 
 # =================================================================
-# SECTION 5 — CSV FILE PATH RESOLVER
+# SECTION 5 — CSV PATH RESOLVER
+#
+# FIX 1: Stage 1 and Stage 2 now write to SEPARATE files.
+#
+# Stage 1 raw output:
+#   RELIANCE_equity_20260713.csv
+#   RELIANCE_PE_1310_FnO_20260713.csv
+#
+# Stage 2 analytics output (is_analytics=True adds _analytics suffix):
+#   RELIANCE_PE_1310_FnO_analytics_20260713.csv
+#
+# This eliminates the header collision where Stage 1 wrote 12-column
+# raw headers and Stage 2 tried to append 13-column Greeks data to
+# the same file, corrupting the CSV structure entirely.
 # =================================================================
 
-def resolve_csv_path(token: int, layout: str) -> Path:
-    """
-    Returns the correct CSV path for a given token.
-
-    SPLIT mode:
-      Equity  → RELIANCE_equity_20260710.csv
-      CE/PE   → RELIANCE_CE_3100_F&O_20260710.csv
-      FUT     → RELIANCE_FUT_20260710.csv
-
-    COMBINED mode:
-      All tokens → combined_20260710.csv
-    """
-    date_str = datetime.now().strftime("%Y%m%d")
+def resolve_csv_path(token: int, layout: str, is_analytics: bool = False) -> Path:
+    date_str   = datetime.now().strftime("%Y%m%d")
+    analytics  = "_analytics" if is_analytics else ""
 
     if layout == "COMBINED":
-        return OUTPUT_DIR / f"combined_{date_str}.csv"
+        suffix = "_analytics" if is_analytics else ""
+        return OUTPUT_DIR / f"combined{suffix}_{date_str}.csv"
 
-    info = token_registry.get(token, {})
+    info   = token_registry.get(token, {})
     symbol = info.get("symbol", str(token))
-    itype = info.get("type", "UNKNOWN")
+    itype  = info.get("type",   "UNKNOWN")
     strike = info.get("strike", "")
 
     if itype == "EQUITY":
         filename = f"{symbol}_equity_{date_str}.csv"
+
     elif itype in ("CE", "PE"):
-        strike_str = str(int(float(strike))) if strike else "0"
-        filename = f"{symbol}_{itype}_{strike_str}_FnO_{date_str}.csv"
+        try:
+            strike_int = str(int(float(strike)))
+        except (ValueError, TypeError):
+            strike_int = "0"
+        filename = f"{symbol}_{itype}_{strike_int}_FnO{analytics}_{date_str}.csv"
+
     elif itype == "FUT":
-        filename = f"{symbol}_FUT_{date_str}.csv"
+        filename = f"{symbol}_FUT{analytics}_{date_str}.csv"
+
     else:
-        filename = f"{symbol}_{itype}_{date_str}.csv"
+        filename = f"{symbol}_{itype}{analytics}_{date_str}.csv"
 
     return OUTPUT_DIR / filename
 
 
 # =================================================================
 # SECTION 6 — STAGE 1: RAW CSV WRITER THREAD
-# Drains the main network queue and writes raw ticks to disk.
-# Copies option ticks to analytics_queue without doing any math.
+#
+# Drains the WebSocket queue instantly and writes raw ticks to disk
+# in batches. For options ticks it also:
+#   - Updates the spot price cache (for equities only, in rupees)
+#   - Forwards a copy to the analytics queue for Stage 2
+#
+# The hot path (enqueue) is O(1) and never blocks.
 # =================================================================
 
 class Stage1Writer:
     def __init__(self, layout: str, analytics_queue: queue.Queue):
-        self._layout = layout
+        self._layout          = layout
         self._analytics_queue = analytics_queue
         self._raw_queue: queue.Queue = queue.Queue()
-        self._batch: dict[str, list[RawTickRow]] = {}   # path → rows
+        # batch dict: csv_path_str → list of RawTickRow
+        self._batch: dict[str, list[RawTickRow]] = {}
+        self._tick_count = 0
         self._thread = threading.Thread(
             target=self._run,
             name="stage1-writer",
@@ -198,7 +226,7 @@ class Stage1Writer:
         log.info("Stage 1 (Raw Writer) started.")
 
     def enqueue(self, row: RawTickRow) -> None:
-        """Called from the WebSocket callback. Never blocks."""
+        """Called from WebSocket callback. Never blocks."""
         self._raw_queue.put(row)
 
     def stop(self) -> None:
@@ -207,7 +235,6 @@ class Stage1Writer:
         log.info("Stage 1 stopped.")
 
     def _run(self) -> None:
-        tick_count = 0
         while True:
             try:
                 item = self._raw_queue.get(timeout=1.0)
@@ -220,33 +247,31 @@ class Stage1Writer:
                 break
 
             # Route to correct CSV bucket
-            path = resolve_csv_path(item.token, self._layout)
-            path_str = str(path)
-            if path_str not in self._batch:
-                self._batch[path_str] = []
-            self._batch[path_str].append(item)
+            path_str = str(resolve_csv_path(item.token, self._layout, is_analytics=False))
+            self._batch.setdefault(path_str, []).append(item)
 
-            # Update spot price cache for equities so Stage 2 can read it
+            # FIX 3: Update spot cache in RUPEES (divide paise by 100)
             info = token_registry.get(item.token, {})
             if info.get("type") == "EQUITY" and item.ltp:
                 with spot_price_lock:
-                    spot_price_cache[info.get("symbol", "")] = item.ltp
+                    spot_price_cache[info.get("symbol", "")] = item.ltp / 100.0
 
             # Forward options ticks to Stage 2 — no math here
             if info.get("type") in ("CE", "PE") and item.ltp:
                 try:
                     self._analytics_queue.put_nowait(item)
                 except queue.Full:
-                    pass   # Drop analytics tick rather than slow the writer
+                    pass   # drop analytics tick rather than slow down the writer
 
-            tick_count += 1
-            if tick_count % CSV_FLUSH_EVERY == 0:
+            self._tick_count += 1
+            if self._tick_count % CSV_FLUSH_EVERY == 0:
                 self._flush_all()
 
-            # Live console feedback
+            # Console feedback
             symbol = info.get("symbol", str(item.token))
-            itype = info.get("type", "")
-            log.info("[%s %s] Price: %.2f", symbol, itype, item.ltp or 0)
+            itype  = info.get("type", "")
+            ltp_r  = (item.ltp or 0) / 100.0
+            log.info("[%s %s] ₹%.2f", symbol, itype, ltp_r)
 
     def _flush_all(self) -> None:
         for path_str, rows in self._batch.items():
@@ -266,135 +291,104 @@ class Stage1Writer:
 
 
 # =================================================================
-# SECTION 7 — BLACK-SCHOLES ENGINE (Stage 2 math)
-# Pure math — no I/O, no side effects.
+# SECTION 7 — BLACK-SCHOLES ENGINE
+#
+# All inputs must be in RUPEES (not paise) before calling these.
+# FIX 3 ensures that by the time we reach this section,
+# spot and ltp have been divided by 100.
 # =================================================================
 
 def _norm_cdf(x: float) -> float:
-    """Standard normal CDF using math.erfc for accuracy."""
     return 0.5 * math.erfc(-x / math.sqrt(2))
 
 
 def _norm_pdf(x: float) -> float:
-    """Standard normal PDF."""
     return math.exp(-0.5 * x * x) / math.sqrt(2 * math.pi)
 
 
-def black_scholes_price(
-    spot: float,
-    strike: float,
-    time_to_expiry: float,
-    sigma: float,
-    rate: float,
-    flag: str,   # "c" for call, "p" for put
-) -> float:
-    if time_to_expiry <= 0 or sigma <= 0:
-        return max(0.0, (spot - strike) if flag == "c" else (strike - spot))
-    d1 = (math.log(spot / strike) + (rate + 0.5 * sigma ** 2) * time_to_expiry) / (
-        sigma * math.sqrt(time_to_expiry)
-    )
-    d2 = d1 - sigma * math.sqrt(time_to_expiry)
+def _bs_price(S: float, K: float, T: float, sigma: float, r: float, flag: str) -> float:
+    if T <= 0 or sigma <= 0:
+        return max(0.0, (S - K) if flag == "c" else (K - S))
+    d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
+    d2 = d1 - sigma * math.sqrt(T)
     if flag == "c":
-        return spot * _norm_cdf(d1) - strike * math.exp(-rate * time_to_expiry) * _norm_cdf(d2)
-    else:
-        return strike * math.exp(-rate * time_to_expiry) * _norm_cdf(-d2) - spot * _norm_cdf(-d1)
+        return S * _norm_cdf(d1) - K * math.exp(-r * T) * _norm_cdf(d2)
+    return K * math.exp(-r * T) * _norm_cdf(-d2) - S * _norm_cdf(-d1)
 
 
-def calc_vega(
-    spot: float, strike: float, time_to_expiry: float, sigma: float, rate: float
-) -> float:
-    if time_to_expiry <= 0 or sigma <= 0:
+def _bs_vega(S: float, K: float, T: float, sigma: float, r: float) -> float:
+    if T <= 0 or sigma <= 0:
         return 0.0
-    d1 = (math.log(spot / strike) + (rate + 0.5 * sigma ** 2) * time_to_expiry) / (
-        sigma * math.sqrt(time_to_expiry)
-    )
-    return spot * _norm_pdf(d1) * math.sqrt(time_to_expiry)
+    d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
+    return S * _norm_pdf(d1) * math.sqrt(T)
 
 
 def calculate_iv(
-    market_price: float,
-    spot: float,
-    strike: float,
-    time_to_expiry: float,
+    market_price: float,   # option LTP in RUPEES
+    spot: float,           # underlying price in RUPEES
+    strike: float,         # strike in RUPEES
+    tte: float,            # time to expiry in years
     rate: float,
-    flag: str,
-    max_iterations: int = 100,
-    tolerance: float = 1e-4,
+    flag: str,             # "c" or "p"
+    max_iter: int = 100,
+    tol: float = 1e-4,
 ) -> float | None:
     """
     Newton-Raphson IV solver with full convergence protection.
-    Returns None if solver fails rather than crashing the thread.
+    Returns None on any failure — never crashes the thread.
     """
-    if time_to_expiry <= 0 or market_price <= 0 or spot <= 0:
+    if tte <= 0 or market_price <= 0 or spot <= 0 or strike <= 0:
         return None
 
-    sigma = 0.20   # initial guess: 20% volatility
+    sigma = 0.20   # starting guess: 20% annualised volatility
 
-    for _ in range(max_iterations):
+    for _ in range(max_iter):
         try:
-            price = black_scholes_price(spot, strike, time_to_expiry, sigma, rate, flag)
-            vega = calc_vega(spot, strike, time_to_expiry, sigma, rate)
+            price = _bs_price(spot, strike, tte, sigma, rate, flag)
+            vega  = _bs_vega(spot, strike, tte, sigma, rate)
             error = price - market_price
 
-            if abs(error) < tolerance:
+            if abs(error) < tol:
                 return sigma
 
-            # Guard: if Vega collapses to zero, stop before division by zero
             if abs(vega) < 1e-6:
                 raise ValueError("Vega collapsed — deep OTM/ITM or near expiry.")
 
             sigma -= error / vega
 
-            # Keep sigma in a sane range
-            if sigma <= 0.001 or sigma > 20.0:
+            if not (0.001 < sigma < 20.0):
                 return None
 
         except (ValueError, ZeroDivisionError, OverflowError, FloatingPointError):
             return None
 
-    return None   # Did not converge within max_iterations
+    return None
 
 
 def calculate_greeks(
-    spot: float,
-    strike: float,
-    time_to_expiry: float,
-    sigma: float,
-    rate: float,
-    flag: str,
+    spot: float, strike: float, tte: float, sigma: float, rate: float, flag: str
 ) -> dict:
-    """
-    Calculate Delta, Gamma, Theta, Vega given a known IV (sigma).
-    Returns dict with None values on any math failure.
-    """
+    """Returns Delta, Gamma, Theta, Vega. All inputs must be in rupees."""
     result = {"delta": None, "gamma": None, "theta": None, "vega": None}
     try:
-        if time_to_expiry <= 0 or sigma <= 0:
+        if tte <= 0 or sigma <= 0:
             return result
-
-        sqrt_t = math.sqrt(time_to_expiry)
-        d1 = (math.log(spot / strike) + (rate + 0.5 * sigma ** 2) * time_to_expiry) / (
-            sigma * sqrt_t
-        )
+        sqrt_t = math.sqrt(tte)
+        d1 = (math.log(spot / strike) + (rate + 0.5 * sigma ** 2) * tte) / (sigma * sqrt_t)
         d2 = d1 - sigma * sqrt_t
         pdf_d1 = _norm_pdf(d1)
-        exp_rt = math.exp(-rate * time_to_expiry)
+        exp_rt = math.exp(-rate * tte)
 
-        if flag == "c":
-            result["delta"] = _norm_cdf(d1)
-        else:
-            result["delta"] = _norm_cdf(d1) - 1.0
-
+        result["delta"] = _norm_cdf(d1) if flag == "c" else _norm_cdf(d1) - 1.0
         result["gamma"] = pdf_d1 / (spot * sigma * sqrt_t)
-        result["vega"] = spot * pdf_d1 * sqrt_t / 100   # per 1% vol move
+        result["vega"]  = spot * pdf_d1 * sqrt_t / 100   # per 1% vol move
 
-        # Theta (per calendar day)
         theta_base = -(spot * pdf_d1 * sigma) / (2 * sqrt_t)
         if flag == "c":
             theta_base -= rate * strike * exp_rt * _norm_cdf(d2)
         else:
             theta_base += rate * strike * exp_rt * _norm_cdf(-d2)
-        result["theta"] = theta_base / 365
+        result["theta"] = theta_base / 365   # per calendar day
 
     except (ValueError, ZeroDivisionError, OverflowError, FloatingPointError):
         pass
@@ -404,14 +398,21 @@ def calculate_greeks(
 
 # =================================================================
 # SECTION 8 — STAGE 2: QUANT ANALYTICS THREAD
-# Waits on the analytics queue, calculates Greeks, writes to F&O CSV.
-# Never blocks Stage 1.
+#
+# FIX 2: Explicit log warning when spot price is missing.
+# FIX 3: Divides option LTP and spot by 100 before Black-Scholes.
+#        Strike from instruments.csv is already in rupees — no change.
+# FIX 4: Batches Greeks rows and flushes every CSV_FLUSH_EVERY rows,
+#        instead of opening the file on every single tick.
 # =================================================================
 
 class Stage2Analytics:
     def __init__(self, layout: str):
-        self._layout = layout
-        self.analytics_queue: queue.Queue = queue.Queue(maxsize=1000)
+        self._layout         = layout
+        self.analytics_queue: queue.Queue = queue.Queue(maxsize=2000)
+        # FIX 4: batch dict mirrors Stage 1 pattern
+        self._batch: dict[str, list[GreeksRow]] = {}
+        self._row_count = 0
         self._thread = threading.Thread(
             target=self._run,
             name="stage2-analytics",
@@ -430,91 +431,135 @@ class Stage2Analytics:
             try:
                 item = self.analytics_queue.get(timeout=1.0)
             except queue.Empty:
+                # Periodic flush even with no new ticks
+                self._flush_all()
                 continue
 
             if item is _STOP:
+                self._flush_all()
                 break
 
-            self._process(item)
+            row = self._compute(item)
+            if row is None:
+                continue
 
-    def _process(self, raw: RawTickRow) -> None:
-        info = token_registry.get(raw.token, {})
-        flag = "c" if info.get("type") == "CE" else "p"
+            # FIX 1: analytics file is separate from raw file
+            path_str = str(resolve_csv_path(item.token, self._layout, is_analytics=True))
+            self._batch.setdefault(path_str, []).append(row)
+
+            self._row_count += 1
+            if self._row_count % CSV_FLUSH_EVERY == 0:
+                self._flush_all()
+
+    def _compute(self, raw: RawTickRow) -> GreeksRow | None:
+        info   = token_registry.get(raw.token, {})
+        flag   = "c" if info.get("type") == "CE" else "p"
         symbol = info.get("symbol", "")
-        strike = float(info.get("strike") or 0)
+        strike_str = info.get("strike", "")
         expiry_str = info.get("expiry", "")
 
-        # Get underlying spot price from shared cache
+        # FIX 2: Explicit warning when equity not in this batch
         with spot_price_lock:
-            spot = spot_price_cache.get(symbol)
+            spot_rupees = spot_price_cache.get(symbol)
 
-        if not spot or not strike:
-            return   # Can't calculate without spot price or strike
+        if spot_rupees is None:
+            log.warning(
+                "Skipping calculation: Spot price for %s not found in this "
+                "process cache. Add the %s equity token to this tracking batch.",
+                symbol, symbol,
+            )
+            return None
+
+        # Strike is already in rupees from instruments.csv
+        try:
+            strike_rupees = float(strike_str)
+        except (ValueError, TypeError):
+            return None
+
+        if strike_rupees <= 0:
+            return None
+
+        # FIX 3: Option LTP arrives in paise — convert to rupees for B-S
+        ltp_rupees = (raw.ltp or 0) / 100.0
 
         # Time to expiry in years
         try:
-            expiry_date = datetime.strptime(expiry_str, "%Y-%m-%d").date()
+            expiry_date = datetime.strptime(expiry_str, "%d-%b-%Y").date()
             tte = max((expiry_date - date.today()).days / 365.0, 0.0)
         except (ValueError, TypeError):
-            tte = 0.0
+            log.warning("Cannot parse expiry date '%s' for token %d", expiry_str, raw.token)
+            return None
 
         if tte <= 0:
-            return   # Expired contract
-
-        ltp = raw.ltp or 0.0
+            return None
 
         # Solve IV
-        iv = calculate_iv(ltp, spot, strike, tte, RISK_FREE_RATE, flag)
+        iv = calculate_iv(ltp_rupees, spot_rupees, strike_rupees, tte, RISK_FREE_RATE, flag)
 
-        # Calculate Greeks only if IV was found
+        # Calculate Greeks only if IV converged
         greeks = {"delta": None, "gamma": None, "theta": None, "vega": None}
         if iv is not None:
-            greeks = calculate_greeks(spot, strike, tte, iv, RISK_FREE_RATE, flag)
+            greeks = calculate_greeks(spot_rupees, strike_rupees, tte, iv, RISK_FREE_RATE, flag)
+
+        # Round for clean CSV output
+        def r6(v):
+            return round(v, 6) if v is not None else None
 
         row = GreeksRow(
             received_at=raw.received_at,
             token=raw.token,
-            symbol=f"{symbol}_{info.get('type', '')}_{int(strike)}",
-            ltp=ltp,
-            underlying_price=spot,
-            strike=strike,
+            symbol=f"{symbol}_{info.get('type', '')}_{int(strike_rupees)}",
+            ltp_rupees=round(ltp_rupees, 2),
+            underlying_rupees=round(spot_rupees, 2),
+            strike_rupees=strike_rupees,
             expiry=expiry_str,
             time_to_expiry_years=round(tte, 6),
-            implied_volatility=round(iv, 6) if iv else None,
-            delta=round(greeks["delta"], 6) if greeks["delta"] is not None else None,
-            gamma=round(greeks["gamma"], 6) if greeks["gamma"] is not None else None,
-            theta=round(greeks["theta"], 6) if greeks["theta"] is not None else None,
-            vega=round(greeks["vega"], 6) if greeks["vega"] is not None else None,
+            implied_volatility=r6(iv),
+            delta=r6(greeks["delta"]),
+            gamma=r6(greeks["gamma"]),
+            theta=r6(greeks["theta"]),
+            vega=r6(greeks["vega"]),
+            open=round(raw.open / 100, 2) if raw.open else None,
+            high=round(raw.high / 100, 2) if raw.high else None,
+            low=round(raw.low / 100, 2) if raw.low else None,
+            close=round(raw.close / 100, 2) if raw.close else None,
+            avg_price=round(raw.avg_price / 100, 2) if raw.avg_price else None,
         )
 
-        # Resolve output path — options go to their F&O file
-        path = resolve_csv_path(raw.token, self._layout)
-        write_header = not path.exists()
 
-        try:
-            with open(path, "a", newline="") as fh:
-                writer = csv.writer(fh)
-                if write_header:
-                    writer.writerow(GreeksRow.headers())
-                writer.writerow(row.to_row())
-        except OSError as exc:
-            log.error("[ERROR] Storage write failure (Greeks): %s", exc)
 
         if iv:
             log.info(
-                "[%s] IV: %.2f%% | Delta: %.4f | Gamma: %.4f | Theta: %.4f | Vega: %.4f",
-                row.symbol,
-                (iv or 0) * 100,
-                greeks.get("delta") or 0,
-                greeks.get("gamma") or 0,
-                greeks.get("theta") or 0,
-                greeks.get("vega") or 0,
+                "[%s] IV: %.2f%% | Δ: %.4f | Γ: %.5f | Θ: %.4f | V: %.4f",
+                row.symbol, (iv * 100),
+                greeks["delta"] or 0, greeks["gamma"] or 0,
+                greeks["theta"] or 0, greeks["vega"] or 0,
             )
+
+        return row
+
+    def _flush_all(self) -> None:
+        for path_str, rows in self._batch.items():
+            if not rows:
+                continue
+            path = Path(path_str)
+            write_header = not path.exists()
+            try:
+                with open(path, "a", newline="") as fh:
+                    writer = csv.writer(fh)
+                    if write_header:
+                        writer.writerow(GreeksRow.headers())
+                    writer.writerows(r.to_row() for r in rows)
+            except OSError as exc:
+                log.error("[ERROR] Storage write failure (Greeks): %s", exc)
+        self._batch = {}
 
 
 # =================================================================
 # SECTION 9 — TICK PARSER
-# Converts raw SDK tick object → RawTickRow
+# Converts raw SDK tick → RawTickRow.
+# Prices are stored AS RECEIVED (paise). Conversion happens in
+# Stage 1 (for spot cache) and Stage 2 (for Black-Scholes).
 # =================================================================
 
 def parse_tick(tick) -> RawTickRow:
@@ -537,7 +582,6 @@ def parse_tick(tick) -> RawTickRow:
 
 # =================================================================
 # SECTION 10 — AUTHENTICATION
-# Credentials come from inherited environment variables
 # =================================================================
 
 def authenticate() -> ArrowClient:
@@ -583,7 +627,10 @@ def build_stream(
     def on_connect() -> None:
         global _reconnect_count
         _reconnect_count = 0
-        log.info("Stream connected. Subscribed to %d assets. Recording data...", len(tokens))
+        log.info(
+            "Stream connected. Subscribed to %d assets. Recording data...",
+            len(tokens),
+        )
         streams.subscribe_market_data(STREAM_MODE, tokens)
 
     def on_disconnect() -> None:
@@ -616,7 +663,7 @@ def register_shutdown(
     stage2: Stage2Analytics,
 ) -> None:
     def _handler(signum, frame):
-        log.info("Shutdown signal received. Flushing and closing...")
+        log.info("Shutdown received — flushing and closing...")
         try:
             streams.disconnect_all()
         except Exception:
@@ -637,7 +684,6 @@ def register_shutdown(
 def main() -> None:
     args = parse_args()
 
-    # Parse token list from CLI argument
     try:
         tokens = [int(t.strip()) for t in args.tokens.split(",") if t.strip()]
     except ValueError:
@@ -653,7 +699,7 @@ def main() -> None:
     print("=" * 60)
     log.info("Tokens: %s | Layout: %s", tokens, args.layout)
 
-    # Validate credentials
+    # Validate credentials inherited from launcher
     required = ["ARROW_APP_ID", "ARROW_USER_ID", "ARROW_PASSWORD",
                 "ARROW_APP_SECRET", "ARROW_TOTP_SECRET"]
     missing = [k for k in required if not os.environ.get(k)]
@@ -661,57 +707,53 @@ def main() -> None:
         log.error("Missing credentials: %s", ", ".join(missing))
         sys.exit(1)
 
-    # Populate token registry from environment if launcher passed metadata,
-    # otherwise use minimal defaults so CSV naming still works
-    # (Launcher can extend this by encoding metadata in env vars if needed)
-    for token in tokens:
-        if token not in token_registry:
-            token_registry[token] = {
-                "token": token,
-                "type": "EQUITY",
-                "symbol": str(token),
-                "strike": "",
-                "expiry": "",
-                "display": str(token),
-            }
-
-    # Also parse richer metadata if launcher encoded it
+    # Build token registry from env vars set by launcher.py
     # Format: ARROW_TOKEN_{token}_META=SYMBOL|TYPE|STRIKE|EXPIRY
     for token in tokens:
-        meta_key = f"ARROW_TOKEN_{token}_META"
-        meta_val = os.environ.get(meta_key, "")
+        token_registry[token] = {
+            "token":   token,
+            "type":    "EQUITY",
+            "symbol":  str(token),
+            "strike":  "",
+            "expiry":  "",
+            "display": str(token),
+        }
+        meta_val = os.environ.get(f"ARROW_TOKEN_{token}_META", "")
         if meta_val:
             parts = meta_val.split("|")
             if len(parts) >= 4:
                 token_registry[token] = {
-                    "token": token,
-                    "symbol": parts[0],
-                    "type": parts[1],
-                    "strike": parts[2],
-                    "expiry": parts[3],
+                    "token":   token,
+                    "symbol":  parts[0],
+                    "type":    parts[1],
+                    "strike":  parts[2],
+                    "expiry":  parts[3],
                     "display": f"{parts[0]} {parts[1]} {parts[2]} {parts[3]}".strip(),
                 }
 
-    # Start Stage 2 first so Stage 1 has a queue to hand off to
+    log.info("Token registry loaded: %d instruments", len(token_registry))
+    for t, info in token_registry.items():
+        log.info("  %d → %s (%s)", t, info["symbol"], info["type"])
+
+    # Start Stage 2 first so Stage 1 has an analytics queue to hand off to
     stage2 = Stage2Analytics(layout=args.layout)
 
-    # Start Stage 1 with reference to Stage 2's analytics queue
+    # Start Stage 1 with reference to Stage 2's queue
     stage1 = Stage1Writer(layout=args.layout, analytics_queue=stage2.analytics_queue)
 
-    # Authenticate
+    # Authenticate (credentials inherited from launcher via env)
     client = authenticate()
 
-    # Build and connect WebSocket stream
+    # Build WebSocket stream
     streams = build_stream(client, tokens, stage1)
 
-    # Register shutdown handlers
+    # Register Ctrl-C / SIGTERM handler
     register_shutdown(streams, stage1, stage2)
 
-    log.info("Starting data queue threads... Done.")
     log.info("Connecting to market data stream...")
     streams.connect_all()
 
-    # Keep process alive — SDK manages reconnects internally
+    # Keep main thread alive — SDK manages reconnects internally
     while True:
         time.sleep(1)
 
