@@ -1,5 +1,5 @@
 """
-MARKET DATA RECORDER — V0.1
+MARKET DATA RECORDER — V0.1.2
 worker.py — Multi-Threaded Data Collection Worker
 
 Spawned by launcher.py as an independent OS process.
