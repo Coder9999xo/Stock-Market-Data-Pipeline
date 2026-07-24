@@ -5,7 +5,7 @@ A high-throughput, multi-threaded market data recorder built to capture live str
 Version 0.1.2 optimizes the command-line interface by introducing a unified entry search bar, dedicated routing options, and flexible escape routes. These changes prevent input loop deadlocks and allow smoother transitions back to the main dashboard menu during workspace setup.
 
 ---
-
+    
 ## Architecture Layout
 
 ```text
