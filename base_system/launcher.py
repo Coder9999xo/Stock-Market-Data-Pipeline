@@ -1,8 +1,13 @@
 """
-MARKET DATA RECORDER — V0.1.2
-launcher.py — Master Control Panel
-"""
+MARKET DATA RECORDER — V2.0
+base_system/launcher.py — Master Control Panel
 
+V2.0 Updates:
+-------------
+- Unified search bar entry point for equity and derivatives.
+- Improved batch handling and interactive drop/edit suite.
+- Clean process separation and safe terminal session closing.
+"""
 import csv
 import io
 import os

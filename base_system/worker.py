@@ -1,36 +1,18 @@
 """
-MARKET DATA RECORDER — V0.1.2
-worker.py — Multi-Threaded Data Collection Worker
+MARKET DATA RECORDER — V2.0
+base_system/worker.py — Multi-Threaded Data Collection Worker
 
-Spawned by launcher.py as an independent OS process.
-Handles WebSocket streaming, raw CSV writing (Stage 1), and
-Black-Scholes Greeks calculation for options (Stage 2).
-
-Arguments passed by launcher.py automatically:
-  --tokens   Comma-separated list of instrument tokens
-  --layout   SPLIT or COMBINED
-
-Bug fixes in this version
---------------------------
-Fix 1 — FILE PATH COLLISION
-  Stage 1 raw ticks and Stage 2 Greeks now write to separate files.
-  Raw options data  → RELIANCE_PE_1310_FnO_20260713.csv
-  Analytics output  → RELIANCE_PE_1310_FnO_analytics_20260713.csv
-
-Fix 2 — SPOT CACHE MISSING WARNING
-  If the underlying equity token is not in this worker's batch,
-  Stage 2 logs a clear warning instead of silently returning None.
-
-Fix 3 — PAISE TO RUPEES CONVERSION
-  The Arrow Trade SDK streams all prices in paise (x100).
-  The instruments.csv strike prices are in rupees.
-  All prices are now divided by 100 before entering Black-Scholes.
-
-Fix 4 — STAGE 2 BATCHED WRITES
-  Stage 2 now batches Greeks rows in memory and flushes every 50
-  rows, matching Stage 1's pattern. No more per-tick file opens.
+V2.0 Updates:
+-------------
+- Unified Price Conversion: All tick prices (LTP, OHLC) are divided by 100 
+  instantly upon arrival in `parse_tick` to normalize everything to rupees.
+- File Path Separation: Raw Stage 1 equity files and Stage 2 Options 
+  Analytics files write to completely separate CSVs to prevent schema corruption.
+- Spot Cache Resiliency: Explicit warnings implemented if an underlying equity 
+  token is missing from the active batch.
+- Stage 2 Batching: Options Greeks calculation now batches writes (flush every 50) 
+  to match Stage 1 and reduce I/O bottlenecking.
 """
-
 import argparse
 import csv
 import logging
@@ -41,6 +23,7 @@ import signal
 import sys
 import threading
 import time
+import time as _time
 from dataclasses import dataclass, fields
 from datetime import datetime, date
 from pathlib import Path
@@ -102,7 +85,7 @@ class RawTickRow:
     token:           int
     symbol:          str
     instrument_type: str
-    ltp:             float   # stored in paise as received from SDK
+    ltp:             float
     net_change:      float
     open:            float
     high:            float
@@ -110,6 +93,8 @@ class RawTickRow:
     close:           float
     volume:          int
     avg_price:       float
+    t1_arrival:      float = 0.0
+    t2_write:        float = 0.0
 
     @classmethod
     def headers(cls) -> list[str]:
@@ -125,9 +110,9 @@ class GreeksRow:
     received_at:          str
     token:                int
     symbol:               str
-    ltp_rupees:           float   # option price in rupees
-    underlying_rupees:    float   # spot price in rupees
-    strike_rupees:        float   # strike price in rupees
+    ltp_rupees:           float
+    underlying_rupees:    float
+    strike_rupees:        float
     expiry:               str
     time_to_expiry_years: float
     implied_volatility:   float | None
@@ -140,6 +125,8 @@ class GreeksRow:
     low:                  float | None
     close:                float | None
     avg_price:            float | None
+    t1_arrival:           float = 0.0
+    t2_write:             float = 0.0
 
     @classmethod
     def headers(cls) -> list[str]:
@@ -168,11 +155,13 @@ class GreeksRow:
 
 def resolve_csv_path(token: int, layout: str, is_analytics: bool = False) -> Path:
     date_str   = datetime.now().strftime("%Y%m%d")
+    sys_name = os.environ.get("SYSTEM_NAME")
+    system_prefix = f"_{sys_name}" if sys_name else "" 
     analytics  = "_analytics" if is_analytics else ""
 
     if layout == "COMBINED":
         suffix = "_analytics" if is_analytics else ""
-        return OUTPUT_DIR / f"combined{suffix}_{date_str}.csv"
+        return OUTPUT_DIR / f"combined{suffix}{system_prefix}_{date_str}.csv"
 
     info   = token_registry.get(token, {})
     symbol = info.get("symbol", str(token))
@@ -180,20 +169,20 @@ def resolve_csv_path(token: int, layout: str, is_analytics: bool = False) -> Pat
     strike = info.get("strike", "")
 
     if itype == "EQUITY":
-        filename = f"{symbol}_equity_{date_str}.csv"
+        filename = f"{symbol}_equity{system_prefix}_{date_str}.csv"
 
     elif itype in ("CE", "PE"):
         try:
             strike_int = str(int(float(strike)))
         except (ValueError, TypeError):
             strike_int = "0"
-        filename = f"{symbol}_{itype}_{strike_int}_FnO{analytics}_{date_str}.csv"
+        filename = f"{symbol}_{itype}_{strike_int}_FnO{analytics}{system_prefix}_{date_str}.csv"
 
     elif itype == "FUT":
-        filename = f"{symbol}_FUT{analytics}_{date_str}.csv"
+        filename = f"{symbol}_FUT{analytics}{system_prefix}_{date_str}.csv"
 
     else:
-        filename = f"{symbol}_{itype}{analytics}_{date_str}.csv"
+        filename = f"{symbol}_{itype}{analytics}{system_prefix}_{date_str}.csv"
 
     return OUTPUT_DIR / filename
 
@@ -254,7 +243,7 @@ class Stage1Writer:
             info = token_registry.get(item.token, {})
             if info.get("type") == "EQUITY" and item.ltp:
                 with spot_price_lock:
-                    spot_price_cache[info.get("symbol", "")] = item.ltp / 100.0
+                    spot_price_cache[info.get("symbol", "")] = item.ltp
 
             # Forward options ticks to Stage 2 — no math here
             if info.get("type") in ("CE", "PE") and item.ltp:
@@ -270,8 +259,7 @@ class Stage1Writer:
             # Console feedback
             symbol = info.get("symbol", str(item.token))
             itype  = info.get("type", "")
-            ltp_r  = (item.ltp or 0) / 100.0
-            log.info("[%s %s] ₹%.2f", symbol, itype, ltp_r)
+            log.info("[%s %s] ₹%.2f", symbol, itype, item.ltp or 0)
 
     def _flush_all(self) -> None:
         for path_str, rows in self._batch.items():
@@ -279,6 +267,14 @@ class Stage1Writer:
                 continue
             path = Path(path_str)
             write_header = not path.exists()
+            
+            # INJECT T2 WRITE TELEMETRY
+            if os.environ.get("BENCHMARK_MODE") == "1":
+                now = time.time()
+                for r in rows:
+                    r.t1_arrival = r.t1_arrival or now
+                    r.t2_write = now
+        
             try:
                 with open(path, "a", newline="") as fh:
                     writer = csv.writer(fh)
@@ -480,7 +476,7 @@ class Stage2Analytics:
             return None
 
         # FIX 3: Option LTP arrives in paise — convert to rupees for B-S
-        ltp_rupees = (raw.ltp or 0) / 100.0
+        ltp_rupees = raw.ltp or 0.0
 
         # Time to expiry in years
         try:
@@ -507,6 +503,7 @@ class Stage2Analytics:
 
         row = GreeksRow(
             received_at=raw.received_at,
+            t1_arrival=raw.t1_arrival,
             token=raw.token,
             symbol=f"{symbol}_{info.get('type', '')}_{int(strike_rupees)}",
             ltp_rupees=round(ltp_rupees, 2),
@@ -519,11 +516,11 @@ class Stage2Analytics:
             gamma=r6(greeks["gamma"]),
             theta=r6(greeks["theta"]),
             vega=r6(greeks["vega"]),
-            open=round(raw.open / 100, 2) if raw.open else None,
-            high=round(raw.high / 100, 2) if raw.high else None,
-            low=round(raw.low / 100, 2) if raw.low else None,
-            close=round(raw.close / 100, 2) if raw.close else None,
-            avg_price=round(raw.avg_price / 100, 2) if raw.avg_price else None,
+            open=round(raw.open, 2) if raw.open is not None else None,
+            high=round(raw.high, 2) if raw.high is not None else None,
+            low=round(raw.low, 2) if raw.low is not None else None,
+            close=round(raw.close, 2) if raw.close is not None else None,
+            avg_price=round(raw.avg_price, 2) if raw.avg_price is not None else None,
         )
 
 
@@ -544,6 +541,14 @@ class Stage2Analytics:
                 continue
             path = Path(path_str)
             write_header = not path.exists()
+            
+            # INJECT T2 WRITE TELEMETRY
+            if os.environ.get("BENCHMARK_MODE") == "1":
+                now = time.time()
+                for r in rows:
+                    r.t1_arrival = r.t1_arrival or now
+                    r.t2_write = now
+           
             try:
                 with open(path, "a", newline="") as fh:
                     writer = csv.writer(fh)
@@ -566,17 +571,18 @@ def parse_tick(tick) -> RawTickRow:
     info = token_registry.get(getattr(tick, "token", 0), {})
     return RawTickRow(
         received_at=datetime.now().isoformat(timespec="microseconds"),
+        t1_arrival=time.time() if os.environ.get("BENCHMARK_MODE") == "1" else 0.0,
         token=getattr(tick, "token", None),
         symbol=info.get("symbol", str(getattr(tick, "token", ""))),
         instrument_type=info.get("type", "UNKNOWN"),
-        ltp=getattr(tick, "ltp", None),
-        net_change=getattr(tick, "net_change", None),
-        open=getattr(tick, "open", None),
-        high=getattr(tick, "high", None),
-        low=getattr(tick, "low", None),
-        close=getattr(tick, "close", None),
+        ltp=round((getattr(tick, "ltp",        None) or 0) / 100.0, 2) or None,
+        net_change=round((getattr(tick, "net_change", None) or 0) / 100.0, 4) or None,
+        open=round((getattr(tick, "open",       None) or 0) / 100.0, 2) or None,
+        high=round((getattr(tick, "high",       None) or 0) / 100.0, 2) or None,
+        low=round((getattr(tick, "low",         None) or 0) / 100.0, 2) or None,
+        close=round((getattr(tick, "close",     None) or 0) / 100.0, 2) or None,
         volume=getattr(tick, "volume", None),
-        avg_price=getattr(tick, "avg_price", None),
+        avg_price=round((getattr(tick, "avg_price", None) or 0) / 100.0, 2) or None,
     )
 
 
