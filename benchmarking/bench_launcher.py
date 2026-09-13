@@ -1,14 +1,35 @@
 """
-BENCHMARKING SUITE — V2.0
+BENCHMARKING SUITE — V2.1
 benchmarking/bench_launcher.py — Master Benchmark Launcher
 
-V2.0 Updates:
--------------
-- Telemetry Injection: Automatically sets `BENCHMARK_MODE=1` in child 
-  processes to track `t1_arrival` and `t2_write`.
-- Fixed Head-to-Head Stagger: Base System now halts properly `STAGGER_SECONDS` 
-  before Redis halts, ensuring identical mathematical durations (e.g., 600s vs 600s).
-- Isolated tracking files using `SYSTEM_NAME` to prevent cross-contamination.
+What this does
+--------------
+Reuses the same instrument search UI as base_system and redis_system
+launchers. Lets you run a timed benchmark session against:
+  1. Base System only    (base_system/worker.py)
+  2. Redis System only   (redis_system/redis_producer + redis_consumer)
+  3. Both head-to-head   (all three processes simultaneously)
+
+How telemetry works
+--------------------
+Sets BENCHMARK_MODE=1 in the child environment. When worker.py,
+redis_producer.py, and redis_consumer.py detect this env var they
+append two extra columns to every CSV row:
+  t1_arrival  — perf_counter when the tick enters on_tick()
+  t2_write    — perf_counter immediately before the CSV flush
+
+Also sets SYSTEM_NAME (bench_base or bench_redis) so head-to-head
+runs write to separate files that don't overwrite each other:
+  RELIANCE_equity_bench_base_20260730.csv
+  RELIANCE_equity_bench_redis_20260730.csv
+
+After the session ends, run bench_metrics.py to analyse the CSVs
+and produce the comparison report. Keeping analysis post-mortem
+means zero observer-effect overhead during the live stream.
+
+Usage
+-----
+(venv) python benchmarking/bench_launcher.py
 """
 
 import csv
@@ -414,7 +435,7 @@ def spawn_base(batch: list[dict]) -> list[subprocess.Popen]:
     return [proc]
 
 
-def spawn_redis(batch: list[dict]) -> list[subprocess.Popen]:
+def spawn_redis(batch: list[dict], num_consumers: int = 1) -> list[subprocess.Popen]:
     token_str  = ",".join(str(i["token"]) for i in batch)
     stream_key = _build_stream_key(batch)
     env        = _build_child_env(batch, "bench_redis")
@@ -433,50 +454,68 @@ def spawn_redis(batch: list[dict]) -> list[subprocess.Popen]:
     print(f"[INFO] Waiting 3s for producer to initialise stream...")
     time.sleep(3)
 
-    consumer_cmd = [
-        sys.executable,
-        str(_ROOT / "redis_system" / "redis_consumer.py"),
-        "--tokens",     token_str,
-        "--stream-key", stream_key,
-        "--layout",     "SPLIT",
-    ]
-    consumer = subprocess.Popen(
-        consumer_cmd, env=env, cwd=str(_ROOT),
-        creationflags=subprocess.CREATE_NEW_CONSOLE,
-    )
-    print(f"[INFO] Redis consumer started (PID: {consumer.pid}).")
-    return [producer, consumer]
+    consumers: list[subprocess.Popen] = []
+    for n in range(1, num_consumers + 1):
+        consumer_id = f"c{n}"
+        consumer_cmd = [
+            sys.executable,
+            str(_ROOT / "redis_system" / "redis_consumer.py"),
+            "--tokens",      token_str,
+            "--stream-key",  stream_key,
+            "--layout",      "SPLIT",
+            "--consumer-id", consumer_id,
+        ]
+        consumer = subprocess.Popen(
+            consumer_cmd, env=env, cwd=str(_ROOT),
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+        )
+        consumers.append(consumer)
+        print(f"[INFO] Redis consumer {consumer_id} started (PID: {consumer.pid}).")
+        if n < num_consumers:
+            time.sleep(1)
+    return [producer] + consumers
+
 
 STAGGER_SECONDS = 20
+
+
 def launch_benchmark(batch: list[dict], mode: int, duration: int) -> None:
     asset_list = [i["key"] for i in batch]
-    base_procs:  list[subprocess.Popen] = []
-    redis_procs: list[subprocess.Popen] = []
     labels: list[str] = []
 
     print()
     print("=" * 60)
     print("  BENCHMARK SESSION STARTING")
     print("=" * 60)
+    mode_labels = ["", "Base Only", "Redis Only", "Head-to-Head"]
     print(f"  Assets   : {', '.join(asset_list)}")
-    print(f"  Mode     : {['', 'Base Only', 'Redis Only', 'Head-to-Head'][mode]}")
-    dur_label = 'Manual stop (Ctrl-C)' if duration == 0 else f'{duration}s per system'
+    print(f"  Mode     : {mode_labels[mode]}")
+    dur_label = "Manual stop (Ctrl-C)" if duration == 0 else f"{duration}s per system"
     print(f"  Duration : {dur_label}")
     print()
+
+    base_procs:  list[subprocess.Popen] = []
+    redis_procs: list[subprocess.Popen] = []
 
     if mode in (1, 3):
         base_procs = spawn_base(batch)
         labels.append("bench_base")
 
+    redis_consumers = 1
     if mode in (2, 3):
+        redis_consumers = _get_int_choice(
+            "[?] Number of Redis consumers to spawn: ", 1, sys.maxsize
+        )
+        if redis_consumers is None:
+            print("[WARN] Consumer count is required. Aborting benchmark.")
+            return
         if mode == 3:
             print(f"[INFO] Pausing {STAGGER_SECONDS}s before starting Redis session...")
             _interruptible_sleep(STAGGER_SECONDS)
-        redis_procs = spawn_redis(batch)
+        redis_procs = spawn_redis(batch, redis_consumers)
         labels.append("bench_redis")
 
     all_procs = base_procs + redis_procs
-
     active_sessions.append({
         "procs":  all_procs,
         "labels": labels,
@@ -585,7 +624,7 @@ def _print_menu() -> None:
     _prune()
     print()
     print("=" * 60)
-    print("         BENCHMARK LAUNCHER — V0.1")
+    print("         BENCHMARK LAUNCHER — V2.1")
     print("=" * 60)
     print(f"  Active sessions: {len(active_sessions)}")
     print()

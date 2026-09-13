@@ -1,5 +1,5 @@
 """
-REDIS MARKET DATA RECORDER — V2.0
+REDIS MARKET DATA RECORDER — V2.1
 redis_system/redis_producer.py — Redis Streams Tick Producer
 
 V2.0 Updates:
@@ -32,7 +32,7 @@ REDIS_DB    = 0
 
 STREAM_MAXLEN = 10_000
 BATCH_SIZE    = 10
-FLUSH_INTERVAL_SECONDS = 0.05   # 50ms
+FLUSH_INTERVAL_SECONDS = 0.01   # 10ms
 
 STREAM_KEY   = "ticks:default"  # overwritten in main()
 WATCH_TOKENS: list[int] = []    # overwritten in main()

@@ -1,5 +1,5 @@
 """
-MARKET DATA RECORDER — V2.0
+MARKET DATA RECORDER — V2.1 — Base System (In-Process Queue Architecture)
 base_system/worker.py — Multi-Threaded Data Collection Worker
 
 V2.0 Updates:
@@ -48,7 +48,7 @@ log = logging.getLogger("worker")
 # =================================================================
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Arrow Trade Worker V0.1")
+    parser = argparse.ArgumentParser(description="Arrow Trade Worker V2.1")
     parser.add_argument("--tokens", required=True)
     parser.add_argument("--layout", choices=["SPLIT", "COMBINED"], default="SPLIT")
     return parser.parse_args()

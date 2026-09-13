@@ -1,13 +1,25 @@
 """
-REDIS MARKET DATA RECORDER — V2.0
+REDIS MARKET DATA RECORDER — V2.1
 redis_system/redis_launcher.py — Redis Session Control Panel
 
-V2.0 Updates:
+Clean production launcher. No benchmark telemetry.
+Mirrors base_system/launcher.py UX exactly.
+
+Each session spawns two processes:
+  1. redis_producer.py — Arrow Trade WebSocket -> Redis Stream
+  2. redis_consumer.py — Redis Stream -> Greeks CSV
+
+Producer always starts 3 seconds before consumer to prevent
+the stream-key deletion race on startup.
+
+Prerequisites
 -------------
-- Added 3-second staggered start between Producer and Consumer to 
-  prevent stream-key race conditions.
-- Mirrored UX and batch building logic to match the base_system launcher.
-- Clean process tracking and graceful termination.
+pip install redis prompt_toolkit requests pyarrow-client
+Redis running in WSL2: sudo service redis-server start
+
+Environment variables:
+  ARROW_APP_ID, ARROW_USER_ID, ARROW_PASSWORD,
+  ARROW_APP_SECRET, ARROW_TOTP_SECRET
 """
 
 import csv
@@ -38,7 +50,7 @@ PRODUCER_HEADSTART_SECONDS = 3
 SPAWN_GATE_SECONDS         = 20
 
 # Each entry:
-# {"producer": Popen, "consumer": Popen,
+# {"producer": Popen, "consumers": [Popen, ...],
 #  "assets": [...], "stream_key": "..."}
 active_sessions: list[dict] = []
 
@@ -411,11 +423,11 @@ def _prune_sessions() -> None:
     global active_sessions
     active_sessions = [
         s for s in active_sessions
-        if s["producer"].poll() is None or s["consumer"].poll() is None
+        if s["producer"].poll() is None or any(c.poll() is None for c in s["consumers"])
     ]
 
 
-def spawn_session(batch: list[dict], layout: str) -> None:
+def spawn_session(batch: list[dict], layout: str, num_consumers: int = 1) -> None:
     global active_sessions
     _prune_sessions()
 
@@ -456,23 +468,30 @@ def spawn_session(batch: list[dict], layout: str) -> None:
     print(f"[INFO] Waiting {PRODUCER_HEADSTART_SECONDS}s for producer to initialise...")
     time.sleep(PRODUCER_HEADSTART_SECONDS)
 
-    # ── Consumer second ───────────────────────────────────────────
-    consumer_cmd = [
-        sys.executable, str(_HERE / "redis_consumer.py"),
-        "--tokens",     token_str,
-        "--stream-key", stream_key,
-        "--layout",     layout,
-    ]
-    consumer = subprocess.Popen(
-        consumer_cmd, env=child_env,
-        cwd=str(_ROOT),
-        creationflags=subprocess.CREATE_NEW_CONSOLE,
-    )
-    print(f"[INFO] Consumer window opened (PID: {consumer.pid}).")
+    # ── N Consumers ──────────────────────────────────────────────
+    consumers: list[subprocess.Popen] = []
+    for n in range(1, num_consumers + 1):
+        consumer_id = f"c{n}"
+        consumer_cmd = [
+            sys.executable, str(_HERE / "redis_consumer.py"),
+            "--tokens",      token_str,
+            "--stream-key",  stream_key,
+            "--layout",      layout,
+            "--consumer-id", consumer_id,
+        ]
+        consumer = subprocess.Popen(
+            consumer_cmd, env=child_env,
+            cwd=str(_ROOT),
+            creationflags=subprocess.CREATE_NEW_CONSOLE,
+        )
+        consumers.append(consumer)
+        print(f"[INFO] Consumer {consumer_id} opened (PID: {consumer.pid}).")
+        if n < num_consumers:
+            time.sleep(1)   # brief stagger between consumer spawns
 
     active_sessions.append({
         "producer":   producer,
-        "consumer":   consumer,
+        "consumers":  consumers,
         "assets":     asset_list,
         "stream_key": stream_key,
     })
@@ -523,14 +542,15 @@ def view_active_sessions() -> None:
     print(f"[INFO] {len(active_sessions)} live session(s):")
     for i, s in enumerate(active_sessions, 1):
         p_status = "running" if s["producer"].poll() is None else "stopped"
-        c_status = "running" if s["consumer"].poll() is None else "stopped"
-        assets   = ", ".join(s["assets"][:4])
+        assets = ", ".join(s["assets"][:4])
         if len(s["assets"]) > 4:
             assets += f" (+{len(s['assets']) - 4} more)"
         print(f"  {i}. Stream : {s['stream_key']}")
         print(f"     Assets  : [{assets}]")
         print(f"     Producer: PID {s['producer'].pid} ({p_status})")
-        print(f"     Consumer: PID {s['consumer'].pid} ({c_status})")
+        for ci, c in enumerate(s["consumers"], 1):
+            cs = "running" if c.poll() is None else "stopped"
+            print(f"     Consumer c{ci}: PID {c.pid} ({cs})")
         print()
 
     raw     = _get_text(
@@ -550,7 +570,8 @@ def view_active_sessions() -> None:
     for idx in indices:
         s = active_sessions[idx]
         print(f"  Closing session {idx + 1} (stream: {s['stream_key']})...")
-        for role, proc in [("Producer", s["producer"]), ("Consumer", s["consumer"])]:
+        all_procs = [("Producer", s["producer"])] + [(f"Consumer c{ci}", c) for ci, c in enumerate(s["consumers"], 1)]
+        for role, proc in all_procs:
             if proc.poll() is None:
                 try:
                     proc.terminate()
@@ -574,7 +595,7 @@ def close_all_sessions() -> None:
         return
     print(f"[INFO] Closing all {len(active_sessions)} session(s)...")
     for s in active_sessions:
-        for proc in [s["producer"], s["consumer"]]:
+        for proc in [s["producer"]] + s["consumers"]:
             if proc.poll() is None:
                 try:
                     proc.terminate()
@@ -607,7 +628,7 @@ def _print_menu() -> None:
     _prune_sessions()
     print()
     print("=" * 60)
-    print("         REDIS MARKET DATA RECORDER — V0.1")
+    print("         REDIS MARKET DATA RECORDER — V2.1")
     print("=" * 60)
     print(f"  Live sessions: {len(active_sessions)} / {MAX_CONCURRENT_SESSIONS}")
     print()
@@ -636,7 +657,13 @@ def main() -> None:
             if not batch:
                 continue
             layout = select_layout()
-            spawn_session(batch, layout)
+            num_c  = _get_int_choice(
+                "[?] Number of consumers to spawn: ", 1, sys.maxsize
+            )
+            if num_c is None:
+                print("[WARN] Consumer count is required. Session not started.")
+                continue
+            spawn_session(batch, layout, num_c)
         elif choice == 2:
             view_active_sessions()
         elif choice == 3:

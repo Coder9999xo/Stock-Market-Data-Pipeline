@@ -10,9 +10,18 @@ env/
 # Ignore specific root-level folders
 /csv/
 
+# Ignore Python bytecode caches anywhere in the repo
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Ignore generated benchmark output (charts, reports, raw result dumps)
+benchmarking/results/
+
 # Ignore local data logs globally
 *.csv
 instruments.json
+instruments.csv
 
 # Exception: Allow .gitkeep files so Git tracks empty directories
 !*.gitkeep

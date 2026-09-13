@@ -1,5 +1,5 @@
 """
-BENCHMARKING SUITE — V2.0
+BENCHMARKING SUITE — V2.1
 benchmarking/bench_metrics.py — Post-Run Analysis Engine
 
 V2.0 Updates:
@@ -39,8 +39,8 @@ TELEMETRY_COLS = {"t1_arrival", "t2_write"}
 # e.g. RELIANCE_equity_bench_base_20260730.csv
 
 BENCH_PATTERN = re.compile(
-    r"^(?P<base>.+?(?:_equity|_analytics))_(?P<system>bench_base|bench_redis)_(?P<date>\d{8})(?:_\d+)?\.csv$"
-)
+     r"^(?P<base>.+?(?:_equity|_analytics))_(?P<system>bench_base|bench_redis(?:_\d+c)?)(?:_c\d+)?_(?P<date>\d{8})(?:_\d+)?\.csv$"
+)   
 
 
 # =================================================================
@@ -115,11 +115,14 @@ def compute_metrics(path: Path) -> dict | None:
                 t2 = _safe_float(row.get("t2_write",   ""))
                 if t1 is None or t2 is None:
                     continue
-                t1_vals.append(t1)
-                t2_vals.append(t2)
-                latency_ms = (t2 - t1) * 1000
-                if latency_ms >= 0:   # guard against clock skew
-                    latencies.append(latency_ms)
+                if t1 > 0:
+                    t1_vals.append(t1)
+                if t2 > 0:
+                    t2_vals.append(t2)
+                if t1 > 0 and t2 > 0:
+                    latency_ms = (t2 - t1) * 1000
+                    if latency_ms > 0:
+                        latencies.append(latency_ms)
                 rows_read += 1
 
     except OSError as exc:
@@ -130,11 +133,13 @@ def compute_metrics(path: Path) -> dict | None:
         return None
 
     # Duration: time between first tick arriving and last tick written
-    duration_s = (max(t2_vals) - min(t1_vals)) if len(t1_vals) > 1 else 0.0
+    valid_t1 = [t for t in t1_vals if t > 0]
+    valid_t2 = [t for t in t2_vals if t > 0]
+    duration_s = (max(valid_t2) - min(valid_t1)) if (valid_t1 and valid_t2) else 0.0
 
     # TPS — bucket by floor(t2_write) to get per-second counts
     second_buckets: dict[int, int] = defaultdict(int)
-    for t2 in t2_vals:
+    for t2 in valid_t2:
         second_buckets[int(t2)] += 1
     peak_tps = max(second_buckets.values()) if second_buckets else 0
     avg_tps  = rows_read / duration_s if duration_s > 0 else 0.0
@@ -400,7 +405,7 @@ def main() -> None:
 
     print()
     print("=" * 60)
-    print("  BENCHMARK METRICS ANALYSER — V0.1")
+    print("  BENCHMARK METRICS ANALYSER — V2.1")
     print("=" * 60)
     print(f"  Scanning : {scan_dir}")
     print()

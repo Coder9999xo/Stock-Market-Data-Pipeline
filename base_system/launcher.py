@@ -1,5 +1,5 @@
 """
-MARKET DATA RECORDER — V2.0
+MARKET DATA RECORDER — V2.1 — Base System (In-Process Queue Architecture)
 base_system/launcher.py — Master Control Panel
 
 V2.0 Updates:
@@ -542,7 +542,7 @@ def safe_exit() -> None:
 # =================================================================
 def print_menu() -> None:
     prune_workers()
-    print("\n" + "="*60 + "\n         MARKET DATA RECORDER — V0.1.2\n" + "="*60)
+    print("\n" + "="*60 + "\n         MARKET DATA RECORDER — V2.1\n" + "="*60)
     print(f"  Live console connections: {len(active_processes)} / {MAX_CONCURRENT_WORKERS}\n")
     print("  1. Track New Stocks / Options\n  2. View Running Tracking Windows\n  3. Close All Tracking Windows\n  4. Exit\n" + "-"*60)
 

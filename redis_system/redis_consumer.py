@@ -1,23 +1,49 @@
 """
-REDIS MARKET DATA RECORDER — V2.0
+REDIS MARKET DATA RECORDER — V2.1
 redis_system/redis_consumer.py — Redis Stream Consumer
 
-V2.0 Updates:
--------------
-- Pure decoupled architecture using Redis XREADGROUP.
-- All duplicate/stray telemetry injection loops removed. $T_2$ write time 
-  safely appended natively before disk flush.
-- Equity ticks update the internal spot cache and write to separate CSVs.
-- Options ticks compute Black-Scholes Greeks using the unified spot cache.
+What this script does
+----------------------
+Reads live tick entries from the Redis Stream published by
+redis_producer.py, deserialises each payload, routes option
+ticks through the Black-Scholes engine, and writes enriched
+analytics CSVs — identical output to base_system/worker.py
+Stage 2, but delivered via Redis Streams instead of an
+in-process queue.
+
+Redis Streams architecture preserved
+--------------------------------------
+- XREADGROUP with consumer groups — acknowledged delivery,
+  no silent tick drops, future multi-consumer ready
+- XACK after each batch — entries leave the pending list
+  only after confirmed processing
+- Connection pooling — one persistent socket, no per-tick
+  connection overhead
+
+Output files (matching base_system naming exactly)
+----------------------------------------------------
+  RELIANCE_equity_YYYYMMDD.csv
+  RELIANCE_PE_1310_FnO_analytics_YYYYMMDD.csv
+
+No benchmark CSVs. No telemetry columns.
+
+Usage
+-----
+Spawned automatically by redis_launcher.py.
+Manual run:
+  (venv) python redis_system/redis_consumer.py
+         --tokens 1499325,141548
+         --stream-key ticks:RELIANCE_PE_20260714
+         --layout SPLIT
 """
-import time as _time
-import time
+
 import argparse
 import csv
 import logging
 import math
 import os
 import sys
+import time 
 import threading
 from dataclasses import dataclass, fields
 from datetime import datetime, date
@@ -34,9 +60,8 @@ REDIS_HOST    = "127.0.0.1"
 REDIS_PORT    = 6379
 REDIS_DB      = 0
 
-STREAM_KEY    = "ticks:default"   # overwritten in main() from --stream-key
+STREAM_KEY    = "ticks:default"   #set dynamically in main()
 GROUP_NAME    = "redis_consumers"
-CONSUMER_NAME = "consumer_1"
 
 FETCH_COUNT     = 10     # entries per XREADGROUP call
 BLOCK_MS        = 100    # ms to block waiting for new entries
@@ -55,8 +80,9 @@ RISK_FREE_RATE = 0.065
 
 # Spot price cache: symbol -> latest LTP in rupees
 # Written by equity ticks in Stage 1 path, read by options math
-spot_price_cache: dict[str, float] = {}
-spot_price_lock  = threading.Lock()
+# Spot price shared across all consumer processes via Redis Hash
+SPOT_CACHE_PREFIX = "spot:"
+_redis_client: "redis.Redis | None" = None   # set in main() after connect
 
 
 # =================================================================
@@ -80,6 +106,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--layout",     default="SPLIT",
                         choices=["SPLIT", "COMBINED"],
                         help="SPLIT = one CSV per instrument, COMBINED = one CSV")
+    parser.add_argument("--consumer-id", default="c1",
+                        help="Unique consumer ID e.g. c1 c2 — used in output filenames")
     return parser.parse_args()
 
 
@@ -286,12 +314,12 @@ def calculate_greeks(
 #   All tokens -> redis_combined_20260714.csv
 # =================================================================
 
-def resolve_csv_path(token: int, layout: str) -> Path:
-    date_str = datetime.now().strftime("%Y%m%d")
-    system_tag = os.environ.get("SYSTEM_NAME", "")
-    suffix = f"_{system_tag}" if system_tag else ""
-    sys_name = os.environ.get("SYSTEM_NAME")
-    system_prefix = f"_{sys_name}" if sys_name else "" 
+def resolve_csv_path(token: int, layout: str, consumer_id: str = "") -> Path:
+    date_str   = datetime.now().strftime("%Y%m%d")
+    sys_name   = os.environ.get("SYSTEM_NAME", "")
+    cons_tag   = f"_{consumer_id}" if consumer_id else ""
+    sys_tag    = f"_{sys_name}"    if sys_name    else ""
+    system_prefix = f"{sys_tag}{cons_tag}"
 
     if layout == "COMBINED":
         return OUTPUT_DIR / f"redis_combined{system_prefix}_{date_str}.csv"
@@ -374,12 +402,11 @@ def process_tick(tick: dict) -> EquityRow | GreeksRow | None:
             return None
         
         sym = info.get("symbol", str(token))
-        with spot_price_lock:
-            spot_price_cache[sym] = ltp_rupees
+        if _redis_client:
+            _redis_client.set(f"{SPOT_CACHE_PREFIX}{sym}", str(ltp_rupees))
         log.info("[%s EQUITY] LTP: %.2f", sym, ltp_rupees)
         return EquityRow(
             received_at=datetime.now().isoformat(timespec="microseconds"),
-            t1_arrival=tick.get("t1_arrival", 0.0),
             token=token,
             symbol=sym,
             ltp_rupees=ltp_rupees,
@@ -390,6 +417,7 @@ def process_tick(tick: dict) -> EquityRow | GreeksRow | None:
             close=round(tick["close"]    / 100, 2) if tick["close"]     is not None else None,
             volume=tick.get("volume", 0),
             avg_price=round(tick["avg_price"] / 100, 2) if tick["avg_price"] else None,
+            t1_arrival=float(tick.get("t1_arrival") or 0.0),
         )
 
     # ── Options: calculate Greeks ─────────────────────────────────
@@ -401,8 +429,14 @@ def process_tick(tick: dict) -> EquityRow | GreeksRow | None:
     symbol = info.get("symbol", "")
     flag   = "c" if itype == "CE" else "p"
 
-    with spot_price_lock:
-        spot = spot_price_cache.get(symbol)
+    spot = None
+    if _redis_client:
+        _val = _redis_client.get(f"{SPOT_CACHE_PREFIX}{symbol}")
+        if _val is not None:
+            try:
+                spot = float(_val)
+            except ValueError:
+                spot = None
 
     if spot is None:
         log.warning(
@@ -442,7 +476,6 @@ def process_tick(tick: dict) -> EquityRow | GreeksRow | None:
 
     return GreeksRow(
         received_at=datetime.now().isoformat(timespec="microseconds"),
-        t1_arrival=tick.get("t1_arrival", 0.0),
         token=token,
         symbol=f"{symbol}_{itype}_{int(strike)}",
         ltp_rupees=round(ltp_rupees, 2),
@@ -460,6 +493,7 @@ def process_tick(tick: dict) -> EquityRow | GreeksRow | None:
         low=round(tick["low"]        / 100, 2) if tick["low"]       is not None else None,
         close=round(tick["close"]    / 100, 2) if tick["close"]     is not None else None,
         avg_price=round(tick["avg_price"] / 100, 2) if tick["avg_price"] else None,
+        t1_arrival=float(tick.get("t1_arrival") or 0.0),
     )
 
 
@@ -468,42 +502,77 @@ def process_tick(tick: dict) -> EquityRow | GreeksRow | None:
 # Buffers rows in memory and flushes every CSV_FLUSH_EVERY rows.
 # Per-token file routing handled via resolve_csv_path().
 # =================================================================
-
 class BatchedCsvWriter:
+    """
+    Flushes to disk when either:
+      - batch reaches flush_every rows  (size trigger)
+      - 10ms elapses since last flush   (time trigger)
+    A background daemon thread handles the time trigger so the
+    main consume loop never blocks waiting for a timeout.
+    A threading.Lock guards _batches so both threads can safely
+    read and write without corrupting data mid-flush.
+    """
+
+    FLUSH_INTERVAL_S = 0.01   # 10ms timeout trigger
+
     def __init__(self, flush_every: int = CSV_FLUSH_EVERY):
         self._flush_every = flush_every
-        # path_str -> list of rows
-        self._batches: dict[str, list[list]] = {}
+        self._batches: dict[str, dict] = {}
+        self._lock = threading.Lock()
+
+        # Background timer thread — flushes whatever is buffered every 10ms
+        self._stop_event = threading.Event()
+        self._timer_thread = threading.Thread(
+            target=self._timer_flush_loop,
+            name="csv-timer-flush",
+            daemon=True,
+        )
+        self._timer_thread.start()
 
     def append(self, token: int, layout: str,
-               row_obj: EquityRow | GreeksRow) -> None:
-        path_str = str(resolve_csv_path(token, layout))
-        # Store header alongside rows so each file gets the right columns
-        if path_str not in self._batches:
-            self._batches[path_str] = {
-                "header": row_obj.headers(),
-                "rows":   [],
-            }
-        self._batches[path_str]["rows"].append(row_obj.to_row())
-        if len(self._batches[path_str]["rows"]) >= self._flush_every:
-            self._flush_path(path_str)
+               row_obj: EquityRow | GreeksRow, consumer_id: str = "") -> None:
+        path_str = str(resolve_csv_path(token, layout, consumer_id))
+        with self._lock:
+            if path_str not in self._batches:
+                self._batches[path_str] = {
+                    "header": row_obj.headers(),
+                    "rows":   [],
+                }
+            self._batches[path_str]["rows"].append(row_obj.to_row())
+            # Size trigger — flush immediately if batch is full
+            if len(self._batches[path_str]["rows"]) >= self._flush_every:
+                self._flush_path_locked(path_str)
 
     def flush_all(self) -> None:
-        for path_str in list(self._batches.keys()):
-            self._flush_path(path_str)
+        """Final flush — called on shutdown. Also stops the timer thread."""
+        self._stop_event.set()
+        with self._lock:
+            for path_str in list(self._batches.keys()):
+                self._flush_path_locked(path_str)
 
-    def _flush_path(self, path_str: str) -> None:
+    def _timer_flush_loop(self) -> None:
+        """Time trigger — wakes every 10ms and flushes whatever is buffered."""
+        while not self._stop_event.wait(timeout=self.FLUSH_INTERVAL_S):
+            with self._lock:
+                for path_str in list(self._batches.keys()):
+                    self._flush_path_locked(path_str)
+
+    def _flush_path_locked(self, path_str: str) -> None:
+        """Must be called with self._lock held."""
         entry = self._batches.get(path_str)
         if not entry or not entry["rows"]:
             return
+
         path         = Path(path_str)
         write_header = not path.exists()
-        
-        # Stamp t2_write (last column) at flush time using wall clock
+
+        # Stamp t2_write at flush time (BENCHMARK_MODE only)
         if os.environ.get("BENCHMARK_MODE") == "1":
             now = time.time()
             for r in entry["rows"]:
-                r[-1] = now   # t2_write is always the last column
+                if not r[-2] or r[-2] == 0.0:
+                    r[-2] = now
+                r[-1] = now
 
         try:
             with open(path, "a", newline="") as fh:
@@ -513,8 +582,8 @@ class BatchedCsvWriter:
                 writer.writerows(entry["rows"])
         except OSError as exc:
             log.error("[ERROR] CSV write failure (%s): %s", path.name, exc)
-        self._batches[path_str]["rows"] = []
 
+        self._batches[path_str]["rows"] = []
 
 # =================================================================
 # SECTION 10 — CONSUMER GROUP SETUP
@@ -525,7 +594,7 @@ def setup_consumer_group(r: redis.Redis) -> None:
         r.xgroup_create(
             name=STREAM_KEY,
             groupname=GROUP_NAME,
-            id="0",
+            id="$",
             mkstream=True,
         )
         log.info("Consumer group '%s' created.", GROUP_NAME)
@@ -540,7 +609,7 @@ def setup_consumer_group(r: redis.Redis) -> None:
 # SECTION 11 — MAIN CONSUME LOOP
 # =================================================================
 
-def consume_loop(r: redis.Redis, layout: str) -> None:
+def consume_loop(r: redis.Redis, layout: str, consumer_id: str = "c1") -> None:
     writer          = BatchedCsvWriter()
     pending_options: list[dict] = []   # holds options ticks waiting for spot price
     total_consumed  = 0
@@ -556,7 +625,7 @@ def consume_loop(r: redis.Redis, layout: str) -> None:
         while True:
             results = r.xreadgroup(
                 groupname=GROUP_NAME,
-                consumername=CONSUMER_NAME,
+                consumername=consumer_id,
                 streams={STREAM_KEY: ">"},
                 count=FETCH_COUNT,
                 block=BLOCK_MS,
@@ -569,18 +638,22 @@ def consume_loop(r: redis.Redis, layout: str) -> None:
                 ids_to_ack = []
 
                 for entry_id, fields_map in entries:
-                    tick      = deserialise(entry_id, fields_map)
-                    result_row = process_tick(tick)
-
+                    tick = deserialise(entry_id, fields_map)
+                    try:
+                        result_row = process_tick(tick)
+                    except Exception as exc:
+                        log.error("process_tick error on token %s: %s — skipping tick",
+                                  tick.get("token"), exc, exc_info=True)
+                        result_row = None
                     if result_row is not None:
-                        writer.append(tick["token"], layout, result_row)
+                        writer.append(tick["token"], layout, result_row, consumer_id)
                         # If this was an equity tick, retry any buffered options
                         if isinstance(result_row, EquityRow):
                             still_pending = []
                             for opt_tick in pending_options:
                                 retry = process_tick(opt_tick)
                                 if retry is not None:
-                                    writer.append(opt_tick["token"], layout, retry)
+                                    writer.append(opt_tick["token"], layout, retry, consumer_id)
                                 else:
                                     still_pending.append(opt_tick)
                             pending_options = still_pending
@@ -620,10 +693,12 @@ def consume_loop(r: redis.Redis, layout: str) -> None:
 # =================================================================
 
 def main() -> None:
-    global STREAM_KEY
+    global STREAM_KEY, _redis_client, GROUP_NAME
 
     args       = parse_args()
     STREAM_KEY = args.stream_key
+    GROUP_NAME = f"grp_{STREAM_KEY.replace(':', '_').replace('.', '_')}"
+    consumer_name = args.consumer_id
 
     tokens = [int(t.strip()) for t in args.tokens.split(",") if t.strip()]
 
@@ -660,6 +735,7 @@ def main() -> None:
         )
         r = redis.Redis(connection_pool=pool)
         r.ping()
+        _redis_client = r
         log.info("Redis connection OK.")
     except redis.exceptions.ConnectionError as exc:
         log.error("Cannot connect to Redis: %s", exc)
@@ -667,7 +743,7 @@ def main() -> None:
         sys.exit(1)
 
     setup_consumer_group(r)
-    consume_loop(r, args.layout)
+    consume_loop(r, args.layout, args.consumer_id)
 
 
 if __name__ == "__main__":
